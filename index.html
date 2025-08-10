@@ -1,0 +1,726 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ugly Bidding – Drill (v1.4)</title>
+  <link rel="stylesheet" href="https://unpkg.com/@picocss/pico@2.0.6/css/pico.min.css">
+  <style>
+    :root { --maxw: 1100px; }
+    main { max-width: var(--maxw); margin: 2rem auto; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    .bid { font-size: 1.35rem; font-weight: 700; }
+    .chips { display:flex; flex-wrap: wrap; gap:.5rem; }
+    .chip { padding:.25rem .6rem; border:1px solid var(--pico-primary); border-radius:999px; cursor:pointer; user-select:none; }
+    .chip.active { background: var(--pico-primary); color: white; }
+    .group { margin: 1rem 0; }
+    .row { display:flex; gap:1rem; align-items:center; flex-wrap: wrap; }
+    .muted { opacity:.75; }
+    .suits { letter-spacing: .06rem; }
+    .hidden { display:none !important; }
+    .result-ok { color: var(--pico-primary); }
+    .result-bad { color: var(--pico-del-color); }
+    .card { border:1px solid var(--pico-muted-border-color); border-radius: 12px; padding: 1rem; }
+
+    /* Context grid: 4 fixed columns (Me, LHO, Partner, RHO) */
+    .ctx-grid { display: grid; grid-template-columns: repeat(4, auto); gap:.05rem .2rem; align-items:center; width:max-content; }
+    .ctx-row { display: contents; }
+    .ctx-cell { padding:.02rem .08rem; text-align:center; white-space:nowrap; }
+    .ctx-cell.empty { opacity:.35; }
+    .ctx-wrap { font-size:1.0rem; line-height:1.4; }
+    mark.small { padding:.15rem .35rem; }
+
+    dialog article { max-width: 520px; }
+  </style>
+</head>
+<body>
+<main class="container">
+  <header class="row" style="justify-content:space-between; align-items:center; gap:.5rem; flex-wrap:wrap;">
+    <h1 style="margin:0;">Ugly Bidding – Drill</h1>
+    <div class="row" style="align-items:center; gap:.5rem; flex-wrap:wrap;">
+      <button id="btnLoadStart" class="primary" style="padding:.35rem .75rem;">Load & start</button>
+      <small id="status" class="mono muted"></small>
+      <small class="muted mono">v1.4 • Aug 10, 2025</small>
+      <button id="btnSettings" class="secondary" aria-label="Settings &amp; Debugging" style="padding:.2rem .5rem;">⚙︎</button>
+    </div>
+  </header>
+
+  <!-- removed cfgForm section; Load & start moved to header -->
+
+  <dialog id="settingsDlg">
+    <article>
+      <header><strong>Settings &amp; Debugging</strong></header>
+      <label for="csvUrl">Dropbox link</label>
+      <input id="csvUrl" type="url" placeholder="(uses default if empty)">
+      <label><input type="checkbox" id="skipWild" checked> Skip rows with heavy wildcards</label>
+      <!-- expandGroups removed -->
+      <div class="grid" id="settingsActions" style="margin-top:.5rem;">
+        <button type="button" id="btnRefresh" class="secondary">Refresh</button>
+        <button type="button" id="btnStats" class="secondary">Stats</button>
+        <button type="button" id="btnExport" class="secondary">Export results CSV</button>
+        <button type="button" id="btnExportIssues" class="secondary">Export issue reports CSV</button>
+      </div>
+      <footer style="display:flex; justify-content:flex-end; gap:.5rem;">
+        <button id="btnSettingsClose" class="contrast">Save &amp; Close</button>
+      </footer>
+    </article>
+  </dialog>
+
+  <section id="quiz" class="hidden card">
+    <div class="row" style="align-items:flex-start;">
+      <div style="flex:1 1 auto; min-width:320px;">
+        <div class="muted">Context</div>
+        <div id="qContext" class="ctx-wrap mono"></div>
+      </div>
+      <div class="muted" id="qIndex"></div>
+    </div>
+
+    <div class="group">
+      <div class="muted">Bid</div>
+      <div id="qBid" class="bid mono"></div>
+    </div>
+
+    <div class="group">
+      <strong>Nature</strong>
+      <div class="chips" id="natureChips"></div>
+    </div>
+    <div class="group">
+      <strong>Forcing level</strong>
+      <div class="chips" id="forceChips"></div>
+    </div>
+    <div class="group" id="lenGroup">
+      <strong>Lengths <span id="lenSuitLabel" class="muted"></span></strong>
+      <div class="chips" id="lenChips"></div>
+      <small class="muted" id="lenHint"></small>
+    </div>
+    <div class="group">
+      <strong>Extras / Conventions</strong>
+      <div class="chips" id="extraChips"></div>
+    </div>
+
+    <label>Notes (optional)
+      <textarea id="notes" rows="2" class="mono"></textarea>
+    </label>
+
+    <div class="row">
+      <button id="btnSubmit" class="contrast">Check answer</button>
+      <button id="btnNext" class="secondary" disabled>Next</button>
+    </div>
+
+    <div id="result" class="group"></div>
+  </section>
+
+  <section id="stats" class="hidden card">
+    <h2>My stats</h2>
+    <div id="statsBody"></div>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dexie@4.0.2/dist/dexie.min.js"></script>
+<script>
+const el = (id)=>document.getElementById(id);
+
+// ---- status helpers
+function say(msg){ el('status').textContent = msg; }
+function sayHtml(msg){ el('status').innerHTML = msg; }
+
+// ---- global error hooks so you see *why* it stalls
+window.addEventListener('error', (e)=>{ sayHtml(`<mark>JS error:</mark> ${e.message}`); });
+window.addEventListener('unhandledrejection', (e)=>{ sayHtml(`<mark>Promise error:</mark> ${(e.reason&&e.reason.message)||e.reason}`); });
+
+function toDropboxRaw(url){
+  try{
+    const u = new URL(url);
+    if (/dropbox\.com$/i.test(u.hostname)){
+      u.hostname = 'dl.dropboxusercontent.com';
+      u.searchParams.delete('dl');
+      u.searchParams.delete('st');
+      u.searchParams.set('raw','1');
+    }
+    return u.toString();
+  }catch{return url}
+}
+
+function toDropboxDl(url){
+  try{
+    const u = new URL(url);
+    if (/dropbox\.com$/i.test(u.hostname)){
+      u.searchParams.set('dl','1');
+      u.searchParams.delete('raw');
+      u.hostname = 'www.dropbox.com';
+    }
+    return u.toString();
+  }catch{return url}
+}
+
+const DEFAULT_LINK = 'https://www.dropbox.com/scl/fi/afjo4z0669b9ob64vm52i/UglyBidding.txt?rlkey=5b1bm5j5vvl88nbyszfz35woy&dl=1';
+
+// ============ Dexie DB ============
+const db = new Dexie('uglybids');
+// v1: attempts only
+db.version(1).stores({ attempts: '++id, itemId, ts' });
+// v2: add reports table
+db.version(2).stores({ attempts: '++id, itemId, ts', reports: '++id, itemId, ts' });
+
+// ============ Helpers ============
+const SUITS = { C:'\u2663', D:'\u2666', H:'\u2665', S:'\u2660' };
+const SUIT_BANG_RX = /!(C|D|H|S)/g; // for explanations
+
+function suitifyExplanation(s){ return (s||'').replace(SUIT_BANG_RX, (_,s)=>SUITS[s]); }
+
+function normalizeSepKeep(raw){ return (raw||'').trim(); }
+
+// Tokenizer: splits adjacent calls and ignores punctuation; treats __ and ** as mostly Pass, 20% Double
+function tokenizeContext(raw){
+  const s = normalizeSepKeep(raw);
+  const out=[]; let i=0; const len=s.length;
+  while(i < len){
+    const ch = s[i];
+    if (ch===' '||ch==='\t'||ch===','||ch==='('||ch===')'||ch==='.'){ i++; continue; }
+    // explicit Pass
+    if (s[i] === '-' && s[i+1] === '-') { out.push('--'); i += 2; continue; }
+    // treated wildcards: __ or ** => mostly Pass, sometimes X
+    if ((s[i] === '_' && s[i+1] === '_') || (s[i] === '*' && s[i+1] === '*')){
+      const tok = Math.random() < 0.2 ? 'Db' : '--';
+      out.push(tok); i += 2; continue;
+    }
+    // Double / Redouble tokens
+    if ((s[i]==='D'||s[i]==='d') && (s[i+1]==='b'||s[i+1]==='B')){ out.push('Db'); i+=2; continue; }
+    if ((s[i]==='R'||s[i]==='r') && (s[i+1]==='d'||s[i+1]==='D')){ out.push('Rd'); i+=2; continue; }
+    // Level + strain (C/D/H/S/N)
+    if (/[1-7]/.test(s[i]) && /[CDHSNcdhsn]/.test(s[i+1])){ out.push(s[i] + s[i+1].toUpperCase()); i+=2; continue; }
+    // separators
+    if (ch==='-' || ch==='_'){ i++; continue; }
+    i++;
+  }
+  return out;
+}
+
+function resolveMajorsInContext(raw){
+  let s = String(raw||'');
+  // quick exit if no symbolic majors present
+  if (s.indexOf('M') === -1 && s.indexOf('O') === -1) return s;
+  const digits = ['1','2','3','4','5','6','7'];
+  const hasH = digits.some(d=>s.indexOf(d+'H')!==-1);
+  const hasS = digits.some(d=>s.indexOf(d+'S')!==-1);
+  if (hasH === hasS) return s; // both seen or neither → leave unresolved
+  const concrete = hasH ? 'H' : 'S';
+  const other = hasH ? 'S' : 'H';
+  for (const d of digits){
+    s = s.split(d+'M').join(d+other);
+    s = s.split(d+'O').join(d+concrete);
+  }
+  return s;
+}
+
+function expandGroupsOnly(s){
+  const out=[''+(s||'')];
+  const re=/\(([^()]+)\)/;
+  // expand the first group once for quiz (show one variant) – keeps UI fast
+  const m = re.exec(s||'');
+  if (m){
+    const alts = m[1].split('|');
+    return alts.map(a => (s||'').replace(m[0], a));
+  }
+  return out;
+}
+
+function expandOneAnyTokens(tokens){
+  const choices = tokens.map(t => t === '1*' ? ['1C','1D','1H','1S'] : [t]);
+  return choices.reduce((acc,arr)=>acc.flatMap(p=>arr.map(x=>[...p,x])), [[]]);
+}
+
+function expandContextToTokenLists(raw, doExpand){
+  const variants = doExpand ? expandGroupsOnly(raw) : [raw||''];
+  const tokenLists = [];
+  for(const v of variants){
+    const toks = tokenizeContext(v);
+    const expanded = expandOneAnyTokens(toks);
+    tokenLists.push(...expanded);
+  }
+  return tokenLists;
+}
+
+function rowHasHeavyWildcards(ctx,bid){
+  const s = (ctx + ' ' + bid).replace(/__/g,'');
+  // Treat symbolic placeholders as heavy wildcards:
+  //  - X/Y/Z as suits (e.g., 4X, 3Y, 2Z) or standalone symbolic letters
+  //  - M/m/O/o (majors/other major/minor variants)
+  //  - any remaining '_' or '**'
+  // NOTE: X/XX are NOT doubles here; only explicit Db/Rd are doubles.
+  return /\*\*|[1-7][XYZxyz]|(?:^|[^A-Za-z])[XYZxyz](?:[^A-Za-z]|$)|(?:^|[^A-Za-z])[MmOo](?:[^A-Za-z]|$)|_/.test(s);
+}
+
+function prettyCall(call){
+  if (!call) return '';
+  if (call === '--') return 'Pass';
+  if (/^Db$/i.test(call)) return 'X';
+  if (/^Rd$/i.test(call)) return 'XX';
+  const m = call.match(/^([1-7])([CDHSN])$/i);
+  if (m){
+    const lvl=m[1], strain=m[2].toUpperCase();
+    if (strain==='N') return lvl+'NT';
+    return lvl + (SUITS[strain]||strain);
+  }
+  return call;
+}
+
+function bidSuitOf(bid){
+  const m = (bid||'').match(/^[1-7]([CDHSN])/i);
+  return m ? m[1].toUpperCase() : null;
+}
+
+function callsToGrid(calls){
+  const L = calls.length;
+  const rows = Array.from({length: Math.ceil(L/4)}, () => Array(4).fill(''));
+  const k = L - 1;
+  for (let i=0;i<L;i++){
+    const d = k - i; // distance from end (0 = most recent)
+    const rowFromBottom = Math.floor(d/4);
+    const row = rows.length - 1 - rowFromBottom; // index from top
+    const col = (3 - (d % 4) + 4) % 4; // chronological left→right in each row
+    const role = (d % 4 === 3) ? 'me' : (d % 4 === 1 ? 'partner' : 'opp');
+    const pc = prettyCall(calls[i]);
+    rows[row][col] = role==='opp' ? `(${pc})` : pc;
+  }
+  return rows;
+}
+
+function formatContextForDisplay(calls){
+  const grid = callsToGrid(calls);
+  return `<div class="ctx-grid">` + grid.map(row=>
+    `<div class="ctx-row">` + row.map(cell=>`<div class="ctx-cell ${cell?'':'empty'}">${cell||''}</div>`).join('') + `</div>`
+  ).join('') + `</div>`;
+}
+
+// ============ Tag extraction (minimal) ============
+function parseTags(expl){
+  const s=(expl||'').toLowerCase();
+  let nature = null;
+  if (/semi[-\s]?natural/.test(s)) nature='Semi-natural';
+  else if (/artificial/.test(s)) nature='Artificial';
+  else if (/natural/.test(s)) nature='Natural';
+
+  let force = null;
+  if (/\bgf\b|game[-\s]?forcing/.test(s)) force='GF';
+  else if (/slam\s*try|slamm?ish/.test(s)) force='SlamTry';
+  else if (/quantitative/.test(s)) force='Quantitative';
+  else if (/\binv(itation(al)?)?\b/.test(s)) force='Invitational';
+  else if (/constructive/.test(s)) force='Constructive';
+  else if (/\bnf\b|non[-\s]?forcing/.test(s)) force='NF';
+  else if (/\bf1\b|forcing(\s+one)?/.test(s)) force='F1';
+  else if (/forcing/.test(s)) force='Forcing';
+
+  const lens=[];
+  const lenRe = /(4\+|5\+|6\+|7\+)\s*(![HSDC]|hearts|spades|diamonds|clubs|majors|minor|minors|major)/g;
+  let m;
+  while ((m = lenRe.exec(s))){
+    const rawLen = m[1];
+    const rawSuit = m[2];
+    let suit=null;
+    if (/![HSDC]/.test(rawSuit)) suit = rawSuit[1];
+    else if (/hearts/.test(rawSuit)) suit='H';
+    else if (/spades/.test(rawSuit)) suit='S';
+    else if (/diamonds/.test(rawSuit)) suit='D';
+    else if (/clubs/.test(rawSuit)) suit='C';
+    else if (/major/.test(rawSuit)) suit='M';
+    else if (/minor/.test(rawSuit)) suit='m';
+    lens.push({ suit: suit||'?', len: rawLen });
+  }
+  const extras=[];
+  if (/stayman/.test(s)) extras.push('Stayman');
+  if (/jacoby/.test(s)) extras.push('Jacoby');
+  if (/transfer/.test(s)) extras.push('Transfer');
+  if (/smolen/.test(s)) extras.push('Smolen');
+  if (/south\s+african|texas/.test(s)) extras.push('South African');
+  if (/\brkc\b/.test(s)) extras.push('RKC');
+  if (/void\s*\(?wood\)?|voidwood/.test(s)) extras.push('Voidwood');
+  if (/splinter/.test(s)) extras.push('Splinter');
+  if (/gambling/.test(s)) extras.push('Gambling');
+  if (/relay/.test(s)) extras.push('Relay');
+  if (/(ask|inquiry)/.test(s)) extras.push('Ask');
+  if (/puppet/.test(s)) extras.push('Puppet');
+  if (/preaccept/.test(s)) extras.push('Preaccept');
+  if (/choice of games/.test(s)) extras.push('Choice of games');
+
+  return { nature, force, lengths:lens, extras };
+}
+
+function toItemId(context, bid){
+  const key = (Array.isArray(context)?context.join('--'):''+context) + '||' + (bid||'').trim();
+  let h=2166136261>>>0; for (let i=0;i<key.length;i++){ h^=key.charCodeAt(i); h = Math.imul(h,16777619); }
+  return (h>>>0).toString(16);
+}
+
+// ============ Quiz engine ============
+let QUEUE=[]; let idx=0; let t0=0; let currentItem=null; let getNature, getForce, getLens, getExtras;
+
+async function fetchText(url, label){
+  say(`Fetching ${label||url}…`);
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort('timeout'), 15000);
+  try{
+    const r = await fetch(url, { cache:'no-store', signal: ctrl.signal });
+    if (!r.ok) throw new Error('HTTP '+r.status);
+    return await r.text();
+  } finally { clearTimeout(timer); }
+}
+
+async function fetchWithFallback(inputUrl){
+  const tries = [
+    { u: toDropboxRaw(inputUrl), label: 'Dropbox raw' },
+    { u: toDropboxDl(inputUrl), label: 'Dropbox dl=1' }
+  ];
+  let lastErr = null;
+  for (const {u,label} of tries){
+    try { return await fetchText(u,label); }
+    catch(e){ lastErr = e; sayHtml(`<mark>Error on ${label}:</mark> ${(e && e.message) || e}`); }
+  }
+  throw lastErr || new Error('Fetch failed');
+}
+
+function parseCSV(text){
+  const { data } = Papa.parse(text, { header:false, skipEmptyLines:false });
+  return data;
+}
+
+async function loadCSV(url){
+  say('Loading…');
+  const rawText = await fetchWithFallback(url);
+  say('Parsing…');
+  const data = parseCSV(rawText);
+  const rows = data.filter(r=>{
+    const f=(i)=>(r[i]||'').trim();
+    const first = [f(0),f(1),f(2)].find(x=>x.length>0)||'';
+    if (!first) return false; // blank
+    if (/^#/.test(first)) return false; // comment
+    if (/^(version|ver\b)/i.test(first)) return false;
+    if (/^(option|button|menu|style|alias)/i.test(first)) return false;
+    return true;
+  });
+  const items = rows.map(r=>({
+    contextRaw: (r[0]||'').trim(),
+    bid: (r[1]||'').trim(),
+    explanation: (r[2]||'').trim(),
+    comments: (r[3]||'').trim(),
+  }));
+  say(`Parsed ${items.length} rows.`);
+  return items;
+}
+
+function concreteVariants(item, cfg){
+  const resolvedCtx = resolveMajorsInContext(item.contextRaw);
+  if (cfg.skipWild && rowHasHeavyWildcards(resolvedCtx, item.bid)) return [];
+  const tokenLists = expandContextToTokenLists(resolvedCtx, cfg.expandGroups);
+  const pick = tokenLists.length ? tokenLists[(Math.random()*tokenLists.length)|0] : [];
+  return [{ ...item, _calls: pick }];
+}
+
+function buildQueue(allItems, cfg){
+  const out=[];
+  for(const it of allItems){ out.push(...concreteVariants(it, cfg)); }
+  for(let i=out.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [out[i],out[j]]=[out[j],out[i]]; }
+  return out;
+}
+
+function mkChips(container, labels, multi=false){
+  container.innerHTML='';
+  const state=new Set();
+  labels.forEach(lbl=>{
+    const span=document.createElement('span');
+    span.className='chip'; span.textContent=lbl; span.dataset.val=lbl;
+    span.addEventListener('click',()=>{
+      if(!multi){
+        [...container.children].forEach(c=>c.classList.remove('active'));
+        state.clear();
+      }
+      if(span.classList.toggle('active')) state.add(lbl); else state.delete(lbl);
+    });
+    container.appendChild(span);
+  });
+  return ()=>[...state];
+}
+
+function mkLenChips(container, suit){
+  container.innerHTML='';
+  const state=new Set();
+  if (!suit || suit==='N'){
+    el('lenHint').textContent = 'No suit length for NT/Pass/other bids';
+    return ()=>[];
+  }
+  el('lenHint').textContent = '';
+  const lens=['4+','5+','6+','7+'];
+  for(const L of lens){
+    const lbl = `${SUITS[suit]} ${L}`;
+    const span=document.createElement('span');
+    span.className='chip suits'; span.textContent=lbl; span.dataset.val=`${suit}:${L}`;
+    span.addEventListener('click',()=>{
+      if(span.classList.toggle('active')) state.add(span.dataset.val); else state.delete(span.dataset.val);
+    });
+    container.appendChild(span);
+  }
+  return ()=>[...state].map(x=>{ const [s,L]=x.split(':'); return {suit:s,len:L}; });
+}
+
+function renderItem(it, i, total){
+  currentItem = it;
+  el('qContext').innerHTML = formatContextForDisplay(it._calls);
+  el('qBid').textContent = prettyCall(it.bid || '');
+  el('qIndex').textContent = `${i+1}/${total}`;
+  el('notes').value='';
+  el('result').innerHTML='';
+  el('btnNext').disabled = true;
+  el('btnSubmit').disabled = false;
+
+  getNature = mkChips(el('natureChips'), ['Artificial','Natural','Semi-natural'], false);
+  getForce  = mkChips(el('forceChips'),  ['NF','F1','Constructive','Invitational','Forcing','GF','Quantitative','SlamTry'], false);
+  const suit = bidSuitOf(it.bid);
+  getLens = mkLenChips(el('lenChips'), suit);
+  el('lenSuitLabel').textContent = suit && suit!=='N' ? `(${SUITS[suit]})` : '(—)';
+  getExtras = mkChips(el('extraChips'), ['Stayman','Jacoby','Transfer','Smolen','Texas','South African','RKC','Voidwood','Splinter','Gambling','Relay','Ask','Puppet','Preaccept','Choice of games'], true);
+
+  t0 = performance.now();
+}
+
+function filterTruthLensForBid(lens, bidSuit){
+  if (!bidSuit || bidSuit==='N') return [];
+  const isMajor = (s)=>s==='H'||s==='S';
+  const isMinor = (s)=>s==='C'||s==='D';
+  return (lens||[]).filter(({suit})=>{
+    if (suit === bidSuit) return true;
+    if (suit === 'M' && isMajor(bidSuit)) return true;
+    if (suit === 'm' && isMinor(bidSuit)) return true;
+    return false;
+  }).map(x=>({ suit: (x.suit==='M'||x.suit==='m') ? bidSuit : x.suit, len: x.len }));
+}
+
+function diffTags(chosen, truth, bidSuit){
+  const miss=[]; const extra=[]; const hit=[];
+  if (truth.nature && chosen.nature !== truth.nature) miss.push(`Nature: ${truth.nature}`); else if (truth.nature && chosen.nature===truth.nature) hit.push(`Nature: ${truth.nature}`);
+  if (truth.force && chosen.force !== truth.force) miss.push(`Force: ${truth.force}`); else if (truth.force && chosen.force===truth.force) hit.push(`Force: ${truth.force}`);
+
+  const truthLens = new Set(filterTruthLensForBid(truth.lengths, bidSuit).map(x=>`${x.suit}:${x.len}`));
+  const chosenLens = new Set((chosen.lengths||[]).map(x=>`${x.suit}:${x.len}`));
+  for(const k of truthLens){ if (!chosenLens.has(k)) miss.push(`Len: ${k}`); else hit.push(`Len: ${k}`); }
+  for(const k of chosenLens){ if (!truthLens.has(k)) extra.push(`Len: ${k}`); }
+
+  const tE = new Set(truth.extras||[]);
+  const cE = new Set(chosen.extras||[]);
+  for(const x of tE){ if (!cE.has(x)) miss.push(`Extra: ${x}`); else hit.push(`Extra: ${x}`); }
+  for(const x of cE){ if (!tE.has(x)) extra.push(`Extra: ${x}`); }
+
+  const total = (truth.nature?1:0) + (truth.force?1:0) + truthLens.size + tE.size;
+  const score = Math.max(0, hit.length - extra.length) / Math.max(1,total);
+  return {score, miss, extra, hit};
+}
+
+async function saveAttempt(rec){ await db.attempts.add(rec); }
+
+function toCSV(rows){
+  const header = ['ts','itemId','context','bid','durationSeconds','score','notes'];
+  const lines = [header.join(',')];
+  for(const r of rows){
+    const dur = (typeof r.durationSec === 'number') ? r.durationSec : ((typeof r.durationMs === 'number') ? r.durationMs/1000 : 0);
+    const sc  = (typeof r.score === 'number') ? r.score : 0;
+    const ctx = Array.isArray(r.context) ? r.context.join(' ') : (r.context || '');
+    const notes = (r.notes || '').replace(/"/g,'""');
+    lines.push([r.ts, r.itemId, '"'+ctx+'"', r.bid, dur.toFixed(2), sc.toFixed(3), '"'+notes+'"'].join(','));
+  }
+  return lines.join('\n');
+}
+
+function toCSVIssues(rows){
+  const header = ['ts','itemId','context','bid','bidSuit','score','reason','comment','chosen_nature','chosen_force','chosen_lengths','chosen_extras','truth_nature','truth_force','truth_lengths','truth_extras','explanation','comments'];
+  const lines = [header.join(',')];
+  const q = (s)=> '"' + String(s||'').replace(/"/g,'""') + '"';
+  const joinLens = (arr)=> (arr||[]).map(x=> ((x && x.suit) ? (x.suit==='N'?'NT':x.suit) : (x && x.suit)) + ' ' + (x && x.len || '') ).join(' | ');
+  const joinArr = (arr)=> (arr||[]).join(' | ');
+  for(const r of rows){
+    const ctx = Array.isArray(r.context) ? r.context.join(' ') : (r.context || '');
+    const sc  = (typeof r.score === 'number') ? r.score : 0;
+    const chosen = r.chosen || {};
+    const truth = r.truth || {};
+    const truthLens = truth.lengthsFiltered || truth.lengths || [];
+    lines.push([
+      r.ts,
+      r.itemId,
+      q(ctx),
+      q(r.bid||''),
+      q(r.bidSuit||''),
+      sc.toFixed ? sc.toFixed(3) : '0.000',
+      q(r.reason||''),
+      q(r.comment||''),
+      q(chosen.nature||''),
+      q(chosen.force||''),
+      q(joinLens(chosen.lengths||[])),
+      q(joinArr(chosen.extras||[])),
+      q(truth.nature||''),
+      q(truth.force||''),
+      q(joinLens(truthLens)),
+      q(joinArr(truth.extras||[])),
+      q(r.explanation||''),
+      q(r.comments||'')
+    ].join(','));
+  }
+  return lines.join('\n');
+}
+
+function renderStats(records){
+  const n = records.length;
+  if (!n){ el('statsBody').innerHTML = '<p class="muted">No attempts yet.</p>'; return; }
+  const avg = (arr)=> (arr.reduce((a,b)=>a+b,0)/arr.length).toFixed(2);
+  const avgSec = avg(records.map(r=>r.durationSec || ((r.durationMs||0)/1000)));
+  const avgPct = (100* (records.reduce((a,b)=>a+b.score,0)/n)).toFixed(1);
+  el('statsBody').innerHTML = `
+    <ul>
+      <li>Total attempts: <strong>${n}</strong></li>
+      <li>Average time: <strong>${avgSec} s</strong></li>
+      <li>Average score: <strong>${avgPct}%</strong></li>
+    </ul>`;
+}
+
+// ============ Wire UI ============
+async function startLoad(){
+  say('Loading…');
+  el('quiz').classList.add('hidden');
+  try{
+    const items = await loadCSV(DEFAULT_LINK);
+    const cfg = { skipWild: el('skipWild') ? el('skipWild').checked : true, expandGroups: true };
+    const q = buildQueue(items, cfg);
+    if (!q.length){ sayHtml('<mark class="small">No quiz items produced</mark>. Try unchecking <strong>Skip rows with heavy wildcards</strong>.'); return; }
+    QUEUE = q; idx = 0;
+    renderItem(QUEUE[idx], idx, QUEUE.length);
+    say(`Loaded ${items.length} rows → ${QUEUE.length} quiz items.`);
+    el('quiz').classList.remove('hidden');
+  }catch(err){ sayHtml(`<mark>Error:</mark> ${err.message}`); }
+}
+
+document.addEventListener('DOMContentLoaded', ()=>{
+  // Header actions
+  const btnLoad = el('btnLoadStart');
+  if (btnLoad) btnLoad.addEventListener('click', (e)=>{ e.preventDefault(); startLoad(); });
+
+  // Settings dialog wiring
+  const settingsDlg = el('settingsDlg');
+  const btnSettings = el('btnSettings');
+  const btnSettingsClose = el('btnSettingsClose');
+  if (btnSettings && settingsDlg) btnSettings.addEventListener('click', ()=> settingsDlg.showModal());
+  if (btnSettingsClose && settingsDlg) btnSettingsClose.addEventListener('click', ()=> settingsDlg.close());
+
+  // Settings actions
+  const btnRefresh = el('btnRefresh');
+  if (btnRefresh) btnRefresh.addEventListener('click', ()=> startLoad());
+
+  const btnStats = el('btnStats');
+  if (btnStats) btnStats.addEventListener('click', async ()=>{
+    el('quiz').classList.add('hidden');
+    el('stats').classList.remove('hidden');
+    const rows = await db.attempts.toArray();
+    renderStats(rows);
+  });
+
+  const btnExport = el('btnExport');
+  if (btnExport) btnExport.addEventListener('click', async ()=>{
+    const rows = await db.attempts.toArray();
+    const csv = toCSV(rows);
+    const blob = new Blob([csv], {type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href=url; a.download='uglybidding-results.csv'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+  });
+  const btnExportIssues = el('btnExportIssues');
+  if (btnExportIssues) btnExportIssues.addEventListener('click', async ()=>{
+    const rows = await db.reports.toArray();
+    const csv = toCSVIssues(rows);
+    const blob = new Blob([csv], {type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href=url; a.download='uglybidding-issues.csv'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+  });
+
+  // Quiz actions
+  const btnSubmit = el('btnSubmit');
+  if (btnSubmit) btnSubmit.addEventListener('click', async ()=>{
+    const chosen = { nature:getNature()[0]||null, force:getForce()[0]||null, lengths:getLens(), extras:getExtras() };
+    const truth = parseTags(currentItem.explanation);
+    const bidSuit = bidSuitOf(currentItem.bid);
+    const {score, miss, extra, hit} = diffTags(chosen, truth, bidSuit);
+    const sec = (performance.now()-t0)/1000;
+
+    const rawCtx = (currentItem.contextRaw || '').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const explanationHtml = `
+      <details open><summary>Official explanation</summary>
+        <div class="mono small muted">Raw context: ${rawCtx || '<em>(empty)</em>'}</div>
+        <div class="mono small muted">Bid: ${prettyCall(currentItem.bid || '')}</div>
+        <div class="mono" style="white-space:pre-wrap; margin-top:.25rem;">${suitifyExplanation(currentItem.explanation || '')}</div>
+        ${currentItem.comments ? `<div class=\"mono\" style=\"white-space:pre-wrap;\"><em>Comments:</em> ${suitifyExplanation(currentItem.comments)}</div>` : ''}
+      </details>`;
+
+    const truthLensForBid = filterTruthLensForBid(truth.lengths, bidSuit);
+const lensLabels = truthLensForBid.map(x => `${SUITS[x.suit]} ${x.len}`);
+const correctItems = [];
+if (truth.nature) correctItems.push(`Nature: <strong>${truth.nature}</strong>`);
+if (truth.force) correctItems.push(`Forcing level: <strong>${truth.force}</strong>`);
+if (lensLabels.length) correctItems.push(`Lengths: ${lensLabels.join(', ')}`);
+if (truth.extras && truth.extras.length) correctItems.push(`Extras: ${truth.extras.join(', ')}`);
+const correctHtml = `<details open><summary>Correct selections (debug)</summary>${correctItems.length ? '<ul>'+correctItems.map(x=>`<li>${x}</li>`).join('') : '<p class="muted">No required selections.</p>'}</details>`;
+
+const issueBlock = `<details open><summary>Final comment</summary>
+      <label>Reason
+        <select id=\"issueReason\">
+          <option value=\"csv_wrong\">CSV may be wrong</option>
+          <option value=\"scoring_wrong\">Scoring may be wrong</option>
+          <option value=\"other\">Other</option>
+        </select>
+      </label>
+      <label>Details
+        <textarea id=\"issueText\" rows=\"3\" class=\"mono\" placeholder=\"What's off?\"></textarea>
+      </label>
+      <button id=\"btnSaveIssue\" class=\"secondary\">Save comment</button>
+      <small id=\"issueMsg\" class=\"mono muted\"></small>
+    </details>`;
+
+    el('result').innerHTML = explanationHtml + `
+      <p>Score: <strong class=\"${score>=0.66?'result-ok':'result-bad'}\">${(score*100).toFixed(0)}%</strong> · Time: <strong>${sec.toFixed(2)} s</strong></p>
+      <details open><summary>Feedback</summary>
+        <div><strong>Missed:</strong> ${miss.length?miss.join(', '):'<span class=\"muted\">None</span>'}</div>
+        <div><strong>Extra:</strong> ${extra.length?extra.join(', '):'<span class=\"muted\">None</span>'}</div>
+        <div><strong>Hit:</strong> ${hit.length?hit.join(', '):'<span class=\"muted\">None</span>'}</div>
+      </details>` + correctHtml + issueBlock;
+
+    // Wire issue save
+    const btnSaveIssue = el('btnSaveIssue');
+    if (btnSaveIssue) btnSaveIssue.addEventListener('click', async ()=>{
+      const reason = (el('issueReason') && el('issueReason').value) || 'other';
+      const comment = (el('issueText') && el('issueText').value.trim()) || '';
+      const rec = {
+        ts: Date.now(),
+        itemId: toItemId(currentItem._calls, currentItem.bid),
+        context: currentItem._calls,
+        bid: currentItem.bid,
+        bidSuit,
+        durationSec: sec,
+        score,
+        reason,
+        comment,
+        chosen,
+        truth,
+        explanation: currentItem.explanation,
+        comments: currentItem.comments
+      };
+      try{ await db.reports.add(rec); if (el('issueMsg')) el('issueMsg').textContent = 'Saved.'; }
+      catch(e){ if (el('issueMsg')) el('issueMsg').textContent = 'Error: ' + (e && e.message || e); }
+    });
+
+  el('btnSubmit').disabled = true; el('btnNext').disabled = false;
+
+    await saveAttempt({ ts: Date.now(), itemId: toItemId(currentItem._calls, currentItem.bid), context: currentItem._calls, bid: currentItem.bid, durationSec: sec, score, notes: el('notes').value.trim() });
+  });
+
+  const btnNext = el('btnNext');
+  if (btnNext) btnNext.addEventListener('click', ()=>{ if (++idx >= QUEUE.length) { idx = 0; } renderItem(QUEUE[idx], idx, QUEUE.length); });
+});
+</script>
+</body>
+</html>
